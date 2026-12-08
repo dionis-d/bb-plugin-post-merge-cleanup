@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.db
+*.db-*
+.bb/

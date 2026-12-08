@@ -1,0 +1,9 @@
+.post-merge-cleanup-confirmation:modal {
+  overscroll-behavior: contain;
+}
+
+.post-merge-cleanup-confirmation::backdrop {
+  background: rgb(0 0 0 / 50%);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

@@ -1,0 +1,64 @@
+{
+  "name": "bb-plugin-post-merge-cleanup",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Retire a bb thread's worktree and job-owned Docker resources after GitHub confirms its pull request merged.",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dionis-d/bb-plugin-post-merge-cleanup.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "worktrees",
+    "pull-requests",
+    "docker"
+  ],
+  "bbMarketplace": {
+    "category": "thread-management",
+    "secondaryCategories": ["code-and-reviews"],
+    "screenshots": ["./screenshots/commands.png"]
+  },
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "Post-merge cleanup",
+    "description": "Archive finished PR threads and remove their worktrees and Docker job resources once GitHub confirms the merge.",
+    "branding": {
+      "icon": "GitMerge"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": []
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "node --test test/*.test.ts && vitest run"
+  },
+  "dependencies": {
+    "@radix-ui/react-slot": "^1.5.1",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.7.3",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@testing-library/react": "^16.3.2",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.23",
+    "jsdom": "^29.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.12"
+  }
+}
