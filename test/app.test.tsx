@@ -1,6 +1,6 @@
 import { fireEvent, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot, type RenderSlotOptions, type RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginRpcResult } from "@get-bb/plugin-sdk";
 import type { rpcContract } from "../src/rpc.ts";
 
@@ -37,6 +37,41 @@ function mount(rpc: NonNullable<RenderSlotOptions["rpc"]>, realtimeConnectionSta
 afterEach(() => slot?.lifecycle.unmount());
 
 describe("Cleanup queue settings", () => {
+  it("registers the clicked thread only when its menu action runs", async () => {
+    const registration = app.threadActions.find((action) => action.id === "mark-ready")!;
+    const call = vi.fn().mockResolvedValue({ message: "Registered" });
+    const toPluginPanel = vi.fn();
+    // The BB menu also supplies unrelated navigation and composer APIs.
+    type MenuContext = Parameters<typeof registration.item>[0];
+    const target: MenuContext["thread"] = { id: thread, projectId: "project_fixture", status: "idle", archivedAt: null,
+      parentThreadId: null, parentNotifications: "auto", pinnedAt: null, sectionId: null, isUnread: false, isHidden: false,
+      environment: { id: "env_fixture", path: "/checkout", status: "ready", hostLifecycle: "active" } };
+    const navigation: Partial<MenuContext["navigate"]> = { toPluginPanel };
+    const input: Partial<MenuContext> = { thread: target, data: { call }, navigate: navigation as MenuContext["navigate"] };
+    const item = registration.item(input as MenuContext);
+    expect(item?.label).toBe("Clean up after merge");
+    expect(item?.disabled).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    await item!.run({ requestRename: vi.fn() });
+    expect(call).toHaveBeenCalledWith("markReady", { threadId: thread, environmentId: "env_fixture", projectId: "project_fixture" });
+    expect(toPluginPanel).toHaveBeenCalledWith("worktrees");
+  });
+  it("lets the user opt a project in and preview without starting real cleanup", async () => {
+    let automatic = false;
+    slot = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: {
+      list: () => initial,
+      projects: () => [{ id: "project_fixture", name: "Widgets", automatic }],
+      setAutomatic: (input) => { automatic = (input as { enabled: boolean }).enabled; return null; },
+      previewSweep: () => ({ ...sweepResult, dryRun: true }),
+    } });
+    fireEvent.click(await slot.findByText("Automatic project cleanup (0)"));
+    fireEvent.click(await slot.findByRole("checkbox", { name: "Widgets" }));
+    await slot.findByText("Automatic project cleanup (1)");
+    fireEvent.click(await slot.findByRole("button", { name: "Preview sweep" }));
+    await slot.findByText("Preview result");
+    expect(slot.inspection.rpcCalls).toContainEqual({ method: "setAutomatic", input: { projectId: "project_fixture", enabled: true } });
+    expect(slot.inspection.rpcCalls.some(({ method }) => method === "sweep")).toBe(false);
+  });
   it("previews in place and requires explicit confirmation for a real sweep", async () => {
     mount({
       list: () => initial,

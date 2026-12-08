@@ -11,26 +11,38 @@ fails a check stays queued with a readable reason.
 ## Install
 
 ```text
-bb plugin install git:https://github.com/dionis-d/bb-plugin-post-merge-cleanup.git@v0.1.0
+bb plugin install https://github.com/dionis-d/bb-plugin-post-merge-cleanup
 ```
 
-The scheduled sweep is off after install. Turn on **Run the scheduled sweep**
-in Settings → Installed plugins → Post-merge cleanup, or run
-`bb plugin config post-merge-cleanup set enabled true`.
+Open **Worktree cleanup** in BB. Choose **Enable schedule** to let BB check
+the queue periodically. You can also preview or run a sweep on demand.
 
 Requirements on the bb server's machine: `git`, the GitHub CLI `gh` signed in
 to github.com, and `docker` when Docker cleanup is used.
 
 ## Use
 
-After the final push and review, register the job from its BB thread:
+**One worktree.** After the final push and review, open the idle BB thread’s
+menu and choose **Clean up after merge**. BB finds the matching GitHub PR
+and opens the queue. A scheduled or manual sweep handles cleanup after merge.
+
+**An entire project.** On the **Worktree cleanup** page, expand **Automatic
+project cleanup** and check a project. Its idle, local worktree threads become
+eligible when the matching PR merges. Choose **Preview sweep** to see what
+would happen, or **Sweep now** for real cleanup. Every project starts in
+manual mode. Primary checkouts, worktrees without a BB thread, threads with
+live children, and threads active after merge are excluded from discovery.
+
+Both options use zero model tokens. Manual registrations keep their own
+authorization when a project is switched off. New work or cancellation
+prevents rediscovery of the same registered commit. Both UI paths handle
+worktrees only. To register a separately linked checkout, an explicit PR
+(including a fork PR that discovery cannot match), or disposable Docker
+resources, run:
 
 ```text
 bb post-merge-cleanup finish https://github.com/<owner>/<repo>/pull/<n> [--worktree <root>] [--docker-job <name>]
 ```
-
-An agent can also call `post_merge_cleanup_finish` once to register the job.
-BB runs scheduled and manual sweeps directly, using zero model tokens.
 
 ```text
 bb post-merge-cleanup list [--all] [--json]     # jobs, state, reason, last sweep
@@ -116,7 +128,8 @@ a missing or invalid timestamp, age starts at the first real sweep that sees
 them finished. A preview leaves these timestamps untouched. Active jobs stay
 in the queue regardless of age.
 
-The queue uses one BB storage row per thread. The last sweep, last scheduled
+After pruning, the plugin remembers the last retired or cancelled commit for
+the thread to prevent automatic re-registration. The last sweep, last scheduled
 outcome, and schedule timestamp each overwrite a single row. Log retention is
 independent of job retention. BB 0.51.0 rotates the per-plugin JSONL log before the next append
 once it exceeds 5 MiB and keeps one previous file. The plugin SDK has no
@@ -144,7 +157,7 @@ bb plugin build
 
 `src/policy.ts` holds the safety policy, `src/queue.ts` the job queue (one
 `bb.storage.kv` row per thread) and sweep loop, and `server.ts` the settings,
-CLI, agent tool, schedule and RPCs. `app.tsx` registers the settings section.
+CLI, schedule and RPCs. `app.tsx` registers the thread action, cleanup page and settings section.
 
 ## License
 

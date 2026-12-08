@@ -48,6 +48,8 @@ export interface ChildProof {
   checkout?: Checkout;
 }
 export interface Job {
+  /** Only automatically discovered jobs depend on a continuing project opt-in. */
+  autoProjectId?: string;
   thread: string;
   revision?: string;
   env: string;
@@ -84,6 +86,8 @@ export interface Environment {
   lifecycle?: { teardown?: { message?: string } | null } | null;
 }
 export interface ThreadRow {
+  projectId: string;
+  statusChangedAt: number;
   id: string;
   parentThreadId: string | null;
   lifecycleOwnerThreadId: string | null;
@@ -97,6 +101,7 @@ export interface ThreadRow {
   environmentHostId: string | null;
 }
 export interface ThreadDetail {
+  projectId: string;
   environmentId: string | null;
   archivedAt: number | null;
   queuedMessageCount: number;
@@ -261,14 +266,35 @@ export function repoAllowed(cfg: Config, pr: PullRequest): boolean {
   return cfg.repoAllowlist.length === 0 || cfg.repoAllowlist.includes(String(pr.base).toLowerCase());
 }
 
+async function githubOrigin(ctx: Ctx, checkout: string): Promise<string> {
+  const origin = (await git(ctx, checkout, "remote", "get-url", "origin"))
+    .replace(/\.git$/, "").replace(/\/+$/, "");
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+)$/i.exec(origin);
+  check(match, "checkout needs a github.com origin");
+  return match[1]!.toLowerCase();
+}
+
+async function findPr(ctx: Ctx, checkout: string, sha: string, branch: string): Promise<string> {
+  const repo = await githubOrigin(ctx, checkout);
+  // A squash merge can leave the original head outside the default branch's history.
+  const endpoint = branch === "HEAD" ? `repos/${repo}/commits/${sha}/pulls?per_page=100` :
+    `repos/${repo}/pulls?state=all&head=${encodeURIComponent(repo.split("/")[0] + ":" + branch)}&per_page=100`;
+  const output = await ctx.run("gh", ["api", "--hostname", "github.com", "--paginate", endpoint, "--jq",
+    '.[] | select(.state == "open" or .merged_at != null) | {url:.html_url, sha:.head.sha, branch:.head.ref}']);
+  const urls = new Set<string>();
+  for (const line of output.split(/\r?\n/).filter(Boolean)) {
+    const pr = JSON.parse(line);
+    if (pr.sha === sha && (branch === "HEAD" || pr.branch === branch) && PR_URL.test(pr.url)) urls.add(pr.url);
+  }
+  check(urls.size === 1, urls.size ? "multiple PRs match this commit; select the PR with the finish command" : "no open or merged PR matches this checkout's HEAD");
+  return [...urls][0]!;
+}
+
 export async function verifyPr(ctx: Ctx, job: Job, pr: PullRequest): Promise<void> {
   check(pr.sha === job.sha && (job.branch === pr.branch || job.branch === "HEAD"),
     "the PR head does not match the registered worktree");
   check(repoAllowed(ctx.cfg, pr), `repository ${pr.base} is not in the allowlist`);
-  const origin = (await git(ctx, job.path, "remote", "get-url", "origin"))
-    .replace(/\.git$/, "").replace(/\/+$/, "");
-  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+)$/i.exec(origin);
-  check(match && [pr.repo, pr.base].map((r) => String(r).toLowerCase()).includes(match[1]!.toLowerCase()),
+  check([pr.repo, pr.base].map((r) => String(r).toLowerCase()).includes(await githubOrigin(ctx, job.path)),
     "checkout origin and PR repository do not match");
 }
 
@@ -357,6 +383,7 @@ function sameCheckout(a: Checkout, b: Checkout | undefined): boolean {
 
 async function familyReady(ctx: Ctx, job: Job, rows: Map<string, ThreadRow>): Promise<void> {
   for (const id of descendants(job.thread, rows)) {
+    check(!job.autoProjectId, "automatic cleanup waits for child threads to close");
     const info = job.children[id];
     const row = rows.get(id)!;
     check(info && !busy(row) && row.environmentId === info.env && !await ctx.bb.hasPendingTodos(id) && await sameTurn(ctx, id, info.cursor),
@@ -371,7 +398,9 @@ async function familyReady(ctx: Ctx, job: Job, rows: Map<string, ThreadRow>): Pr
 
 export interface FinishRequest {
   threadId: string | undefined;
-  pr: string;
+  pr?: string | undefined;
+  /** Bind a UI click or discovery to the displayed thread environment and project. */
+  target?: { environmentId: string; projectId: string; automatic?: boolean };
   /** Checkout root; defaults to the thread's environment path. */
   worktree?: string | undefined;
   dockerJob?: string | undefined;
@@ -382,7 +411,13 @@ export async function buildJob(ctx: Ctx, request: FinishRequest): Promise<Job> {
   const tid = request.threadId ?? "";
   check(THREAD_ID.test(tid), "run finish from the owning bb thread");
   const detail = await ctx.bb.thread(tid);
+  const target = request.target;
+  if (target) {
+    check(!detail.archivedAt && detail.environmentId === target.environmentId && detail.projectId === target.projectId,
+      "thread moved or was archived; refresh the thread");
+  }
   check(detail.environmentId, "the thread has no environment");
+  const cursor = await latestSeq(ctx, tid);
   const env = await ctx.bb.environment(detail.environmentId);
   check(env.hostId === ctx.cfg.hostId, "this plugin only cleans up checkouts on the bb server's own machine");
   check(env.path, "the thread's environment has no checkout path");
@@ -395,16 +430,21 @@ export async function buildJob(ctx: Ctx, request: FinishRequest): Promise<Job> {
       "separate job worktree must belong to the thread's repository");
   }
   let kind: Kind = same(p, main) ? "primary" : "git";
+  if (target) check(kind !== "primary", "primary checkout is always kept; select a worktree thread");
   if (direct && env.managed && kind !== "primary") {
     check(sharedOnlyByThisThread(env), "shared or multi-repository environment needs individual review");
     kind = "bb";
   }
   check(kind === "bb" || !within(p, ctx.cfg.managedWorktreeRoot), "worktree belongs to another managed environment");
+  const sha = await git(ctx, p, "rev-parse", "HEAD");
+  const branch = await git(ctx, p, "rev-parse", "--abbrev-ref", "HEAD");
+  check(request.pr || target, "provide a GitHub PR URL");
   const job: Job = {
     thread: tid, env: env.id, path: p, primary: main, kind, direct,
-    sha: await git(ctx, p, "rev-parse", "HEAD"),
-    branch: await git(ctx, p, "rev-parse", "--abbrev-ref", "HEAD"),
-    url: request.pr, prompt: await latestSeq(ctx, tid), phase: "waiting", children: {},
+    sha, branch, url: request.pr ?? await findPr(ctx, p, sha, branch),
+    prompt: cursor, phase: "waiting", children: {},
+    ...(target && { dockerDone: true }),
+    ...(target?.automatic && { autoProjectId: target.projectId }),
   };
   if (request.dockerJob) {
     checkJobName(ctx.cfg, tid, request.dockerJob);
@@ -412,9 +452,21 @@ export async function buildJob(ctx: Ctx, request: FinishRequest): Promise<Job> {
     job.dockerContext = ctx.cfg.dockerContext;
     job.dockerEndpoint = await localEndpoint(ctx, ctx.cfg.dockerContext);
   }
-  await verifyPr(ctx, job, await prInfo(ctx, request.pr));
+  const pr = await prInfo(ctx, job.url);
+  if (target) check(pr.merged || pr.state === "open", "PR closed without merging");
+  if (target?.automatic) check(pr.merged, "PR open");
+  await verifyPr(ctx, job, pr);
   if (direct && kind !== "primary") {
     const rows = await ctx.bb.threads();
+    if (target) {
+      const row = rows.get(tid);
+      check(row && !busy(row) && !row.archivedAt && row.projectId === target.projectId &&
+        row.environmentId === target.environmentId && await sameTurn(ctx, tid, cursor), "thread changed or still has work");
+      if (target.automatic) {
+        check(row.statusChangedAt <= Date.parse(pr.mergedAt ?? ""), "thread was active after the merge");
+        check(!descendants(tid, rows).length, "automatic cleanup waits for child threads to close");
+      }
+    }
     for (const id of descendants(tid, rows)) {
       const row = rows.get(id)!;
       if (busy(row)) continue;
@@ -583,6 +635,7 @@ export async function lifecycle(ctx: Ctx, job: Job, save: (job: Job) => Promise<
     return ["done", await releaseDocker(ctx, job)];
   }
   const thread = await bb.thread(tid);
+  if (job.autoProjectId && thread.projectId !== job.autoProjectId) return ["cancelled", "thread moved to a different project"];
   check(thread.environmentId === job.env, "thread moved to a different environment");
   if (!(await sameTurn(ctx, tid, job.prompt))) return ["cancelled", "new work arrived; register again when finished"];
   const env = await bb.environment(job.env);
@@ -637,6 +690,7 @@ export async function lifecycle(ctx: Ctx, job: Job, save: (job: Job) => Promise<
     // Docker cleanup can take minutes: re-read the thread, its environment and the
     // archive cascade right before archiving.
     const now = await bb.thread(tid);
+    check(!job.autoProjectId || now.projectId === job.autoProjectId, "thread moved to a different project");
     check(!now.archivedAt, "thread was archived during cleanup; the next sweep continues");
     check(now.environmentId === job.env, "thread moved to a different environment");
     const envNow = await bb.environment(job.env);
@@ -662,6 +716,7 @@ export async function lifecycle(ctx: Ctx, job: Job, save: (job: Job) => Promise<
   check(await sameTurn(ctx, tid, job.prompt), "thread received new work");
   const latest = await bb.threads();
   const own = latest.get(tid);
+  check(!job.autoProjectId || own?.projectId === job.autoProjectId, "thread moved to a different project");
   if (own && !own.archivedAt) check(!busy(own), "thread resumed during cleanup");
   check(!(await checkoutInUse(ctx, latest, p, new Set())), "a thread is using the worktree");
   await checkoutGuard(ctx, job);

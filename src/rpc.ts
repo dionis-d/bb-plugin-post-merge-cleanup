@@ -7,6 +7,7 @@ export const QUEUE_CHANGED = "queueChanged";
 // Accept BB-generated IDs and the wider ID format supported by existing imports.
 export const threadIdInput = z.string().regex(THREAD_ID);
 const revision = z.union([z.uuidv4(), z.literal(LEGACY_REVISION)]);
+const id = z.string().min(1).max(200);
 
 const count = z.number().int().nonnegative();
 const sweepOutput = z.object({
@@ -18,6 +19,19 @@ const sweepOutput = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  markReady: {
+    input: z.strictObject({ threadId: threadIdInput, environmentId: id, projectId: id }),
+    output: z.object({ message: z.string() }),
+  },
+  projects: {
+    input: z.null(), output: z.array(z.object({ id, name: z.string(), automatic: z.boolean() })),
+  },
+  setAutomatic: {
+    input: z.strictObject({ projectId: id, enabled: z.boolean() }), output: z.null(),
+  },
+  setSchedule: {
+    input: z.strictObject({ enabled: z.boolean() }), output: z.null(),
+  },
   list: {
     input: z.null(),
     output: z.object({
@@ -33,6 +47,7 @@ export const rpcContract = defineRpcContract({
       jobs: z.array(z.object({
         thread: z.string().regex(THREAD_ID),
         revision,
+        automatic: z.boolean().optional(),
         phase: z.enum(["waiting", "retiring", "docker-pending", "done", "cancelled"]),
         prUrl: z.string().regex(PR_URL).nullable(),
         reason: z.string().nullable(),

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { Hold, THREAD_ID, canReplace, lifecycle, type Ctx, type Job, type Phase } from "./policy.ts";
+import { Hold, THREAD_ID, buildJob, busy, canReplace, lifecycle, type Ctx, type Job, type Phase } from "./policy.ts";
 
 export const DEFAULT_RETENTION_DAYS = 30;
 export const MAX_RETENTION_DAYS = 3650;
@@ -20,6 +20,7 @@ const checkoutSchema = z.object({
   path: z.string(), primary: z.string(), sha: z.string(), branch: z.string(), env: z.string(),
 });
 export const jobSchema = z.object({
+  autoProjectId: z.string().optional(),
   thread: z.string().regex(THREAD_ID),
   env: z.string(),
   path: z.string(),
@@ -82,7 +83,11 @@ export class Queue {
         }
         if (checked >= cutoff) return false;
       }
-      if (!dry) await this.kv.delete(`job:${threadId}`);
+      if (!dry) {
+        // History can expire while a thread is still present or later gets unarchived.
+        await this.kv.set(`skipAuto:${threadId}`, current.sha);
+        await this.kv.delete(`job:${threadId}`);
+      }
       return true;
     });
   }
@@ -107,6 +112,15 @@ export class Queue {
     await this.locked(job.thread, async () => {
       if (!canReplace(await this.get(job.thread), job)) throw new Hold("another cleanup is outstanding");
       await this.put({ ...job, revision: randomUUID() });
+    });
+  }
+
+  /** Never replace a manual registration or revive a previously closed job at the same SHA. */
+  async acceptDiscovered(job: Job, dry: boolean): Promise<boolean> {
+    return this.locked(job.thread, async () => {
+      if (await this.get(job.thread) || await this.kv.get(`skipAuto:${job.thread}`) === job.sha) return false;
+      if (!dry) await this.put({ ...job, revision: randomUUID() });
+      return true;
     });
   }
 
@@ -161,14 +175,45 @@ export interface SweepResult {
   pruned: number;
 }
 
-export async function sweep(ctx: Ctx, queue: Queue, dry: boolean, retentionDays = DEFAULT_RETENTION_DAYS): Promise<SweepResult> {
+export async function sweep(ctx: Ctx, queue: Queue, dry: boolean, retentionDays = DEFAULT_RETENTION_DAYS,
+  autoProjects: ReadonlySet<string> = new Set()): Promise<SweepResult> {
   const result: SweepResult = { lines: [], failures: [], active: 0, errors: 0, pruned: 0 };
   const startedAt = ctx.cfg.now();
   const recordFailure = (line: string) => {
     result.errors++;
     if (result.failures.length < 5) result.failures.push(line.slice(0, 300));
   };
-  for (const stored of await queue.all()) {
+  const jobs = await queue.all();
+  const previews = new Set<Job>();
+  if (autoProjects.size) {
+    const registered = new Set(jobs.map((job) => job.thread));
+    try {
+      for (const row of (await ctx.bb.threads()).values()) {
+        if (!autoProjects.has(row.projectId) || registered.has(row.id) || row.archivedAt || busy(row) ||
+          row.environmentHostId !== ctx.cfg.hostId || !row.environmentId || !row.environmentPath) continue;
+        try {
+          if (!fs.statSync(path.join(row.environmentPath, ".git"), { throwIfNoEntry: false })?.isFile()) continue;
+          const job = await buildJob(ctx, { threadId: row.id, target: {
+            environmentId: row.environmentId, projectId: row.projectId, automatic: true,
+          } });
+          if (await queue.acceptDiscovered(job, dry)) {
+            jobs.push(job);
+            if (dry) previews.add(job);
+          }
+        } catch (error) {
+          if (error instanceof Hold) continue;
+          const message = `${row.id} discovery: ${(error as Error).message}`;
+          recordFailure(message);
+          result.lines.push(message);
+        }
+      }
+    } catch (error) {
+      const message = `Project discovery: ${(error as Error).message}`;
+      recordFailure(message);
+      result.lines.push(message);
+    }
+  }
+  for (const stored of jobs) {
     try {
       if (isFinished(stored)) {
         if (await queue.pruneFinished(stored, startedAt, retentionDays, dry)) result.pruned++;
@@ -177,13 +222,17 @@ export async function sweep(ctx: Ctx, queue: Queue, dry: boolean, retentionDays 
       result.active++;
       await queue.locked(stored.thread, async () => {
         // Re-read under the lock: a cancel may have landed since the listing.
-        const job = await queue.get(stored.thread);
+        const job = await queue.get(stored.thread) ?? (previews.has(stored) ? stored : null);
         if (!job || isFinished(job)) return;
         const dockerBefore = job.trimAttempt;
         let phase: Phase = job.phase;
         let message: string;
         try {
-          [phase, message] = await lifecycle(ctx, job, (j) => queue.put(j), dry);
+          if (job.autoProjectId && !autoProjects.has(job.autoProjectId)) {
+            message = "automatic cleanup is off for this project";
+          } else {
+            [phase, message] = await lifecycle(ctx, job, (j) => queue.put(j), dry);
+          }
         } catch (error) {
           if (error instanceof Hold) {
             message = error.message;
