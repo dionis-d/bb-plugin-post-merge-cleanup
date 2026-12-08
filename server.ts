@@ -48,7 +48,7 @@ function bbPort(sdk: Sdk): BbPort {
   return {
     async thread(threadId) {
       const t = await sdk.threads.get({ threadId });
-      return { environmentId: t.environmentId, archivedAt: t.archivedAt, queuedMessageCount: t.queuedMessageCount };
+      return { projectId: t.projectId, environmentId: t.environmentId, archivedAt: t.archivedAt, queuedMessageCount: t.queuedMessageCount };
     },
     async hasPendingTodos(threadId) {
       try {
@@ -149,6 +149,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   const kv = bb.storage.kv;
   const queue = new Queue(kv);
+  const autoPrefix = "autoProject:";
+  const autoProjects = async () => new Set((await kv.list(autoPrefix)).map((key) => key.slice(autoPrefix.length)));
+  bb.events.on("thread.deleted", async ({ thread }) => { await kv.delete(`skipAuto:${thread.id}`); });
   const invalidate = () => bb.realtime.publish(QUEUE_CHANGED, null);
   settings.onChange(invalidate);
   type Settings = Awaited<ReturnType<typeof settings.get>>;
@@ -206,7 +209,7 @@ export default async function plugin(bb: BbPluginApi) {
     const preview = dry && trigger !== "schedule";
     const startedAt = new Date().toISOString();
     try {
-      const result = await sweep(await context(s), queue, dry, s.retentionDays);
+      const result = await sweep(await context(s), queue, dry, s.retentionDays, await autoProjects());
       if (preview) return result;
       const prefix = dry ? "[dry-run] " : "";
       for (const line of result.lines) bb.log.info(prefix + clip(line));
@@ -284,6 +287,30 @@ export default async function plugin(bb: BbPluginApi) {
     throw error;
   };
   bb.rpc.register(rpcContract, {
+    async markReady({ threadId, environmentId, projectId }) {
+      return { message: await finish({ threadId, target: { environmentId, projectId } }).catch(rpcFail) };
+    },
+    async projects() {
+      const [projects, automatic] = await Promise.all([bb.sdk.projects.list({ includePersonal: true }), autoProjects()]);
+      return projects.map(({ id, name }) => ({ id, name, automatic: automatic.has(id) }));
+    },
+    async setAutomatic({ projectId, enabled }) {
+      // Serialize opt-out with cleanup so a successful response takes effect before the next deletion.
+      await withSweep(async () => {
+        if (enabled) {
+          await bb.sdk.projects.get({ projectId });
+          await kv.set(autoPrefix + projectId, true);
+        } else {
+          await kv.delete(autoPrefix + projectId);
+        }
+        invalidate();
+      }).catch(rpcFail);
+      return null;
+    },
+    async setSchedule({ enabled }) {
+      await settings.experimental_set({ enabled });
+      return null;
+    },
     async list() {
       const { jobs, last, active, schedule } = await queueSnapshot();
       return {
@@ -294,6 +321,7 @@ export default async function plugin(bb: BbPluginApi) {
         } : null,
         jobs: jobs.map((job) => ({
           thread: job.thread, phase: job.phase, revision: job.revision ?? LEGACY_REVISION,
+          ...(job.autoProjectId && { automatic: true }),
           prUrl: typeof job.url === "string" && job.url.length <= MAX_FIELD && PR_URL.test(job.url) ? job.url : null,
           reason: job.message ? clip(job.message) : null, checked: job.checked ?? null,
         })),
@@ -407,22 +435,4 @@ export default async function plugin(bb: BbPluginApi) {
       }),
     },
   }));
-
-  bb.agents.registerTool({
-    name: "post_merge_cleanup_finish",
-    description: "Register the calling thread's final pushed commit so its worktree, thread and job Docker resources are cleaned up after GitHub confirms the PR merged. Call it only when the requested work and reviews are finished and remaining local files are disposable.",
-    presentation: { label: { pending: "Registering post-merge cleanup", completed: "Registered post-merge cleanup" } },
-    parameters: z.object({
-      prUrl: z.string().describe("https://github.com/<owner>/<repo>/pull/<n>"),
-      worktree: z.string().optional().describe("Absolute checkout root; defaults to the thread's environment"),
-      dockerJob: z.string().optional().describe("Job-owned Docker Compose project / Buildx builder name"),
-    }),
-    async execute({ prUrl, worktree, dockerJob }, { threadId }) {
-      try {
-        return await finish({ threadId, pr: prUrl, worktree, dockerJob });
-      } catch (error) {
-        return { content: [{ type: "text", text: clip((error as Error).message) }], isError: true };
-      }
-    },
-  });
 }

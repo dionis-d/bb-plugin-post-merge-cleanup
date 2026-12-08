@@ -25,7 +25,7 @@ function git(cwd: string, ...args: string[]): string {
 
 function row(id: string, extra: Partial<ThreadRow> = {}): ThreadRow {
   return {
-    id, parentThreadId: null, lifecycleOwnerThreadId: null, archivedAt: null, status: "idle",
+    id, projectId: "project_fixture", statusChangedAt: 0, parentThreadId: null, lifecycleOwnerThreadId: null, archivedAt: null, status: "idle",
     queuedWork: "none", hasPendingInteraction: false, activity: {}, environmentId: "env_1",
     environmentPath: null, environmentHostId: HOST, ...extra,
   };
@@ -82,7 +82,7 @@ beforeEach(() => {
     dockerTrim: false, mergeDelayMs: 0, now: Date.now,
   };
   const bb: BbPort = {
-    thread: async () => ({ environmentId: world.env.id, archivedAt: null, queuedMessageCount: 0 }),
+    thread: async () => ({ projectId: "project_fixture", environmentId: world.env.id, archivedAt: null, queuedMessageCount: 0 }),
     hasPendingTodos: async () => false,
     environment: async (id) => (id === world.env.id ? world.env : world.envs[id]!),
     threads: async () => world.rows,
@@ -96,7 +96,8 @@ beforeEach(() => {
     bb, cfg: world.cfg,
     run: async (tool, args, options) => {
       if (tool === "git") return realGit(tool, args, options);
-      if (tool === "gh") return JSON.stringify(world.pr);
+      if (tool === "gh") return args.includes("--paginate") ?
+        JSON.stringify({ url: URL, sha: world.pr.sha, branch: world.pr.branch }) : JSON.stringify(world.pr);
       if (tool === "docker") {
         world.docker.push(args);
         if (args[0] === "context") return world.dockerHost;
@@ -188,7 +189,7 @@ describe("new work", () => {
   });
   test("a queued message that arrives during Docker cleanup stops the archive", async () => {
     let calls = 0;
-    w.ctx.bb.thread = async () => ({ environmentId: "env_1", archivedAt: null, queuedMessageCount: calls++ ? 1 : 0 });
+    w.ctx.bb.thread = async () => ({ projectId: "project_fixture", environmentId: "env_1", archivedAt: null, queuedMessageCount: calls++ ? 1 : 0 });
     await held(job(), /thread received new work/, false);
     assert.deepEqual(w.archived, []);
   });
@@ -399,7 +400,7 @@ describe("settings", () => {
   });
   test("a linked git worktree is removed after the archive grace", async () => {
     w.rows.set(TID, row(TID, { archivedAt: Date.now() - 120_000 }));
-    w.ctx.bb.thread = async () => ({ environmentId: "env_1", archivedAt: Date.now() - 120_000, queuedMessageCount: 0 });
+    w.ctx.bb.thread = async () => ({ projectId: "project_fixture", environmentId: "env_1", archivedAt: Date.now() - 120_000, queuedMessageCount: 0 });
     const [phase, message] = await step(job({ kind: "git", phase: "retiring", dockerDone: true }));
     assert.deepEqual([phase, message], ["done", "Git removed the registered worktree"]);
     assert.equal(fs.existsSync(w.wt), false);
@@ -423,6 +424,68 @@ describe("queue", () => {
     await assert.rejects(q.register(job({ path: w.main })), /another cleanup is outstanding/);
     await q.cancel(TID);
     await q.register(job({ path: w.main }));
+  });
+  const target = { projectId: "project_fixture", environmentId: "env_1" };
+  const automatic = new Set([target.projectId]);
+  test("a menu click registers an open PR and binds the selected environment", async () => {
+    w.pr.merged = false;
+    w.pr.state = "open";
+    const marked = await buildJob(w.ctx, { threadId: TID, target });
+    assert.equal(marked.url, URL);
+    assert.equal(marked.sha, w.sha);
+    assert.equal(marked.dockerDone, true);
+    assert.equal(marked.autoProjectId, undefined);
+    await assert.rejects(buildJob(w.ctx, { threadId: TID, target: { ...target, environmentId: "env_other" } }), /moved/);
+  });
+  test("only opted-in projects discover jobs; preview is read-only and manual registration wins", async () => {
+    const q = new Queue(memoryKv());
+    assert.equal((await sweep(w.ctx, q, true)).active, 0);
+    assert.equal((await sweep(w.ctx, q, true, 30, new Set(["other"]))).active, 0);
+    assert.match((await sweep(w.ctx, q, true, 30, automatic)).lines.join(" "), /would close bb job/);
+    assert.equal(await q.get(TID), null);
+    assert.deepEqual(w.archived, []);
+    await q.register(await buildJob(w.ctx, { threadId: TID, target }));
+    const stored = await q.get(TID);
+    assert.equal((await sweep(w.ctx, q, false, 30, automatic)).active, 1);
+    assert.equal((await q.get(TID))?.revision, stored?.revision);
+    assert.deepEqual(w.archived, [TID]);
+  });
+  test("automatic cleanup skips open PRs, child threads and activity after merge", async () => {
+    const q = new Queue(memoryKv());
+    w.pr.merged = false;
+    w.pr.state = "open";
+    assert.equal((await sweep(w.ctx, q, false, 30, automatic)).active, 0);
+    w.pr.merged = true;
+    w.rows.set("thr_child", row("thr_child", { parentThreadId: TID }));
+    assert.equal((await sweep(w.ctx, q, false, 30, automatic)).active, 0);
+    w.rows.delete("thr_child");
+    w.rows.get(TID)!.statusChangedAt = 1;
+    assert.equal((await sweep(w.ctx, q, false, 30, automatic)).active, 0);
+    assert.deepEqual(w.archived, []);
+  });
+  test("opt-out holds discovered jobs and a cancellation survives history pruning", async () => {
+    const q = new Queue(memoryKv());
+    fs.writeFileSync(path.join(w.wt, "notes.txt"), "keep");
+    await sweep(w.ctx, q, false, 30, automatic);
+    assert.equal((await q.get(TID))?.autoProjectId, target.projectId);
+    fs.unlinkSync(path.join(w.wt, "notes.txt"));
+    await sweep(w.ctx, q, false);
+    assert.match((await q.get(TID))!.message!, /off for this project/);
+    await q.cancel(TID);
+    await sweep(w.ctx, q, false, 0, automatic);
+    assert.equal((await sweep(w.ctx, q, false, 0, automatic)).active, 0);
+    assert.deepEqual(w.archived, []);
+    await q.register(await buildJob(w.ctx, { threadId: TID, target }));
+    await sweep(w.ctx, q, false);
+    assert.deepEqual(w.archived, [TID]);
+  });
+  test("an automatically discovered merged worktree runs once without touching Docker", async () => {
+    const q = new Queue(memoryKv());
+    const result = await sweep(w.ctx, q, false, 30, automatic);
+    assert.equal(result.errors, 0);
+    assert.equal((await q.get(TID))?.phase, "retiring");
+    assert.deepEqual(w.archived, [TID]);
+    assert.deepEqual(w.docker, []);
   });
   test("stale cancellation leaves a waiting or finished job's replacement intact", async () => {
     const q = new Queue(memoryKv());

@@ -2,11 +2,13 @@ Clean up after merged pull requests without losing work.
 
 ## What you get
 
-- A `bb post-merge-cleanup finish` command and agent tool that an agent runs
-  at the end of a PR job to register its final pushed commit.
+- Choose **Clean up after merge** in a thread's menu to mark a worktree
+  ready, or enable automatic cleanup for selected projects.
+- Open **Worktree cleanup** to preview candidates, run a sweep, pause the
+  schedule or cancel a queued job.
 - A scheduled sweep that archives the thread, removes its worktree and its
-  job-owned Docker containers, networks, volumes and builder once GitHub
-  confirms the merge.
+  explicitly registered Docker resources once GitHub confirms the merge.
+  Use `bb post-merge-cleanup finish` to specify a PR, checkout or Docker job.
 - `list`, `sweep --dry-run` and `cancel` commands that show each job's state
   and the reason it is still queued.
 

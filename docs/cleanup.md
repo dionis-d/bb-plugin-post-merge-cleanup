@@ -9,28 +9,42 @@ Docker resources. A job that fails a check stays queued with its reason.
 ## At the end of a PR job
 
 Register only when the requested work and reviews are finished, the final
-commit is pushed, and any remaining local files are disposable. Run it from
-the checkout that produced the PR, also while the PR is still open:
+commit is pushed, and any remaining local files are disposable. Choose **Clean
+up after merge** in the thread menu to register its current worktree, even
+while the PR is open. Open **Worktree cleanup** to preview, run, or schedule
+cleanup. To pass an explicit checkout, PR, or Docker job, use the CLI from
+the checkout that produced the PR:
 
 ```text
 bb post-merge-cleanup finish <PR-URL> [--worktree <checkout-root>] [--docker-job <name>]
 ```
 
 - `--worktree` selects a linked worktree you created for this job; the
-  default is the current directory (the agent tool defaults to the thread's
-  environment checkout).
+  CLI default is the current directory.
 - `--docker-job` names the job's disposable Docker Compose project and Buildx
   builder (see below).
-- The `post_merge_cleanup_finish` agent tool does the same with
-  `prUrl`, `worktree` and `dockerJob`.
 - A child thread with its own PR registers its own checkout.
 - If the thread gets more work later, the queued job cancels itself. Register
   again at the next closeout.
-- Report a registration error in your final reply. It means the job cannot
+- A registration error means the job cannot
   be identified safely, for example a PR head that is not the local HEAD, an
   origin that is not the PR repository, or a shared environment.
 - Uncommitted, untracked and ignored files are checked at sweep time, not at
   registration: they keep the job queued instead of failing `finish`.
+
+## Automatic projects
+
+Check a project under **Automatic project cleanup** to include its local BB
+worktree threads in scheduled and manual sweeps. A candidate must have a
+unique matching merged PR, be idle since the merge and have no live children.
+The usual checks for ownership, changes and locks also apply. Discovery uses
+the checkout's GitHub origin and exact head commit. Primary checkouts and
+unattached worktrees stay in place. Use the thread menu for jobs finished
+after the merge or the CLI to resolve an ambiguous PR.
+
+A preview leaves the queue and checkouts untouched. Unchecking a project
+pauses its automatic registrations. Manually marked jobs continue. The manual
+and automatic worktree flows leave Docker resources alone.
 
 ## Disposable Docker jobs
 

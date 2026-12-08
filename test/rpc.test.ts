@@ -20,11 +20,17 @@ async function fixture(
   config = async () => ({ primaryHostId: "host_fixture" }),
   getThread = async () => makeThreadResponse({ environmentId: "env_moved" }),
 ) {
+  const project = { id: "project_fixture", kind: "standard" as const, name: "Widgets",
+    createdAt: 0, updatedAt: 0, gitRemoteUrl: null, sources: [] };
   const { bb, harness } = createFakePluginHost({
     settings: { enabled: true, retentionDays: 0 },
     sdk: {
       system: { config },
       threads: { get: getThread },
+      projects: { list: async () => [project], get: async ({ projectId }) => {
+        assert.equal(projectId, project.id);
+        return project;
+      } },
     },
   });
   t.after(() => harness.lifecycle.dispose());
@@ -37,6 +43,20 @@ async function fixture(
     } satisfies Job);
   return { harness, kv: bb.storage.kv, job, ...harness.behavior };
 }
+
+test("project opt-in is independent of the schedule and does not register any checkout", async (t) => {
+  const { callRpc, kv } = await fixture(t);
+  const p = { id: "project_fixture", name: "Widgets" };
+  assert.deepEqual(await callRpc("projects"), [{ ...p, automatic: false }]);
+  await callRpc("setSchedule", { enabled: false });
+  await callRpc("setAutomatic", { projectId: p.id, enabled: true });
+  assert.deepEqual(await callRpc("projects"), [{ ...p, automatic: true }]);
+  assert.equal((await callRpc("list") as Snapshot).schedule.enabled, false);
+  await callRpc("setAutomatic", { projectId: p.id, enabled: false });
+  assert.deepEqual(await callRpc("projects"), [{ ...p, automatic: false }]);
+  await assert.rejects(callRpc("markReady", { threadId: THREAD, projectId: p.id, environmentId: "env_old" }), { code: "conflict" });
+  assert.deepEqual(await kv.list("job:"), []);
+});
 
 test("RPC validates real and legacy thread IDs and returns a queue projection", async (t) => {
   const { callRpc, runCli, setSettings, job, harness } = await fixture(t);
