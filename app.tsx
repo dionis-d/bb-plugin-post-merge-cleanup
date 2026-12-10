@@ -73,7 +73,7 @@ function ProjectChoices() {
     <p className="my-2 text-sm text-muted-foreground">Checked projects authorize sweeps to archive idle threads and remove their clean worktrees after the matching PR merges. For other projects, choose Clean up after merge in a thread’s menu.</p>
     {projects.map((p) => <label key={p.id} className="flex min-h-8 items-center gap-2">
       <input type="checkbox" checked={p.automatic} disabled={pending} onChange={(e) => void toggle(p.id, e.target.checked)} />
-      {p.name}
+      <span className="min-w-0 [overflow-wrap:anywhere]">{p.name}</span>
     </label>)}
     {error && <p role="alert">{error} <button type="button" onClick={() => void refresh()}>Retry</button></p>}
   </details>;
@@ -324,10 +324,11 @@ export default definePluginApp((app) => {
     },
   });
   app.slots.navPanel({ id: "worktrees", path: "worktrees", title: "Worktree cleanup", icon: "GitMerge",
-    component: () => <main className="mx-auto max-w-3xl space-y-4 p-4">
-      <h1 className="text-xl font-semibold">Worktree cleanup</h1>
-      <ProjectChoices />
-      <CleanupQueue />
+    component: () => <main aria-label="Worktree cleanup" tabIndex={0} className="h-full min-h-0 w-full min-w-0 overflow-y-auto overscroll-y-contain p-4 md:p-5">
+      <div className="mx-auto w-full max-w-3xl space-y-4">
+        <ProjectChoices />
+        <CleanupQueue />
+      </div>
     </main>,
   });
   app.slots.settingsSection({ id: "cleanup-queue", title: "Cleanup queue", component: function QueueSettings() {
